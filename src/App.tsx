@@ -51,10 +51,42 @@ export function App() {
   const unlockedRef = useRef(false);
 
   const [activeKeys, setActiveKeys] = useState<Set<number>>(() => new Set());
+  const [curtainDismissed, setCurtainDismissed] = useState(false);
+  const [audioRunning, setAudioRunning] = useState<boolean>(() =>
+    audioEngine.isRunning(),
+  );
   const [poseStatus, setPoseStatus] = useState<{
     label: string;
     tone: PoseTone;
   }>({ label: 'Stillness', tone: 'idle' });
+
+  useEffect(() => audioEngine.subscribeState(setAudioRunning), []);
+
+  // Automatically recover AudioContext after iOS Control Center / sleep / app switching
+  useEffect(() => {
+    const resumeIfNeeded = () => {
+      if (unlockedRef.current && audioEngine.getContextState() !== 'running') {
+        audioEngine.unlockSync();
+      }
+    };
+    window.addEventListener('touchstart', resumeIfNeeded, {
+      capture: true,
+      passive: true,
+    });
+    window.addEventListener('touchend', resumeIfNeeded, {
+      capture: true,
+      passive: true,
+    });
+    window.addEventListener('click', resumeIfNeeded, {
+      capture: true,
+      passive: true,
+    });
+    return () => {
+      window.removeEventListener('touchstart', resumeIfNeeded, { capture: true });
+      window.removeEventListener('touchend', resumeIfNeeded, { capture: true });
+      window.removeEventListener('click', resumeIfNeeded, { capture: true });
+    };
+  }, []);
 
   const syncUiFromLiveState = useCallback(() => {
     const state = liveStateRef.current;
@@ -62,9 +94,14 @@ export function App() {
     setPoseStatus(summarizePose(state.activeOrder));
   }, []);
 
-  const handleUnlock = useCallback(async () => {
+  const handleUnlock = useCallback(() => {
     unlockedRef.current = true;
-    await audioEngine.unlock();
+    audioEngine.unlockSync();
+    void audioEngine.unlock();
+  }, []);
+
+  const handleCurtainDismissed = useCallback(() => {
+    setCurtainDismissed(true);
   }, []);
 
   const handleKeyEngage = useCallback(
@@ -86,16 +123,9 @@ export function App() {
         syncUiFromLiveState();
       }
 
-      if (unlockedRef.current) {
-        audioEngine.noteOn(keyIndex);
-      } else {
-        unlockedRef.current = true;
-        void audioEngine.unlock().then(() => {
-          if (liveStateRef.current.activeKeys.has(keyIndex)) {
-            audioEngine.noteOn(keyIndex);
-          }
-        });
-      }
+      unlockedRef.current = true;
+      audioEngine.unlockSync();
+      audioEngine.noteOn(keyIndex);
     },
     [syncUiFromLiveState],
   );
@@ -250,8 +280,25 @@ export function App() {
       {/* Whisper-quiet monochrome animated film grain */}
       <div aria-hidden="true" className="film-grain" />
 
+      {/* Subtle recovery tap target if mobile OS leaves Web Audio suspended/interrupted */}
+      {curtainDismissed && !audioRunning && (
+        <button
+          id="audio-resume-pill"
+          type="button"
+          onTouchStart={handleUnlock}
+          onTouchEnd={handleUnlock}
+          onClick={handleUnlock}
+          className="fixed right-3 top-[max(env(safe-area-inset-top),14px)] z-40 cursor-pointer border border-[#F5F4F0]/35 bg-[#050505]/90 px-2.5 py-1 font-mono text-[9px] font-normal uppercase tracking-[0.22em] text-[#F5F4F0]/88"
+        >
+          Sound Muted — Tap
+        </button>
+      )}
+
       {/* Mobile-safe Audio Unlock Curtain */}
-      <AudioCurtain onUnlock={handleUnlock} />
+      <AudioCurtain
+        onUnlock={handleUnlock}
+        onDismissed={handleCurtainDismissed}
+      />
     </main>
   );
 }

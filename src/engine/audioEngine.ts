@@ -11,19 +11,89 @@ const SHIMMER_NOTES: Readonly<Record<number, string>> = {
   11: 'B5',
 };
 
+// Tiny valid silent PCM WAV to switch iOS Safari / WebKit into the playback audio session
+// so Web Audio sounds even when the hardware Ring/Silent switch is muted.
+const SILENT_WAV_DATA_URI =
+  'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA';
+
+export function needsContextResume(state: string | undefined): boolean {
+  return state !== 'running';
+}
+
+export function createMonotonicTime(
+  lastTime: number,
+  candidate: number,
+  minStep = 0.002,
+): number {
+  return candidate > lastTime ? candidate : lastTime + minStep;
+}
+
+/**
+ * Deterministic exponential-decay impulse response channel generator.
+ * Runs synchronously without OfflineAudioContext so iOS Safari never stalls or fails.
+ */
+export function fillImpulseChannel(
+  target: Float32Array,
+  decaySeconds: number,
+  sampleRate: number,
+  seed: number,
+): void {
+  const len = target.length;
+  if (len === 0) return;
+  const safeDecay = Math.max(0.05, decaySeconds);
+  const safeRate = Math.max(1000, sampleRate);
+  const preDelaySamples = Math.min(len, Math.floor(safeRate * 0.014));
+  let s = seed >>> 0 || 1;
+
+  for (let i = 0; i < len; i++) {
+    // Fast xorshift32 PRNG in [-1, 1]
+    s ^= s << 13;
+    s ^= s >>> 17;
+    s ^= s << 5;
+    const white = ((s >>> 0) / 4294967295) * 2 - 1;
+
+    if (i < preDelaySamples) {
+      target[i] = 0;
+      continue;
+    }
+
+    const t = (i - preDelaySamples) / safeRate;
+    // Soft fade-in over first 8ms avoids a sharp pre-delay click
+    const attack = t < 0.008 ? t / 0.008 : 1;
+    const env = Math.exp((-4.6 * t) / safeDecay) * attack;
+    target[i] = white * env * 0.65;
+  }
+}
+
+export type AudioStateListener = (running: boolean) => void;
+
 export class MarionetteAudioEngine {
-  private initialized = false;
-  private initPromise: Promise<void> | null = null;
+  private graphBuilt = false;
   private disposed = false;
+  private stateListenerBound = false;
+  private iosSessionPrimed = false;
+  private webkitBufferPrimed = false;
+  private silentAudioEl: HTMLAudioElement | null = null;
+  private stateListeners = new Set<AudioStateListener>();
+
+  // Per-node monotonic timestamps to prevent Tone.js RangeErrors on multi-touch chords
+  private lastClickNoiseTime = -1;
+  private lastClickTapTime = -1;
+  private lastCrackNoiseTime = -1;
+  private lastSubThudTime = -1;
+  private lastScreechTime = -1;
+  private lastRaspNoiseTime = -1;
 
   private masterLimiter: Tone.Limiter | null = null;
   private harmonicGain: Tone.Gain | null = null;
+  private harmonicWetGain: Tone.Gain | null = null;
   private harmonicDelay: Tone.PingPongDelay | null = null;
-  private harmonicReverb: Tone.Reverb | null = null;
+  private harmonicConvolver: ConvolverNode | null = null;
 
   private dissonantGain: Tone.Gain | null = null;
+  private dissonantWetGain: Tone.Gain | null = null;
   private dissonantDistortion: Tone.Distortion | null = null;
-  private dissonantReverb: Tone.Reverb | null = null;
+  private dissonantConvolver: ConvolverNode | null = null;
 
   // Tactile mechanical micro-click (10-15ms dry transient)
   private clickFilter: Tone.Filter | null = null;
@@ -55,84 +125,260 @@ export class MarionetteAudioEngine {
 
   private activeNotes = new Set<number>();
 
+  public getContextState(): string {
+    try {
+      return Tone.getContext().rawContext.state;
+    } catch {
+      return 'suspended';
+    }
+  }
+
+  public isRunning(): boolean {
+    return this.getContextState() === 'running';
+  }
+
+  public subscribeState(listener: AudioStateListener): () => void {
+    this.stateListeners.add(listener);
+    listener(this.isRunning());
+    return () => {
+      this.stateListeners.delete(listener);
+    };
+  }
+
+  private emitState(): void {
+    const running = this.isRunning();
+    this.stateListeners.forEach((cb) => {
+      try {
+        cb(running);
+      } catch {
+        // ignore listener errors
+      }
+    });
+  }
+
+  private bindStateListener(): void {
+    if (this.stateListenerBound) return;
+    try {
+      const rawCtx = Tone.getContext().rawContext;
+      if (rawCtx && typeof rawCtx.addEventListener === 'function') {
+        rawCtx.addEventListener('statechange', () => {
+          this.emitState();
+        });
+        this.stateListenerBound = true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private primeIosPlaybackSession(): void {
+    if (this.iosSessionPrimed) return;
+    // iOS 17+ WebKit AudioSession API — lets Web Audio bypass the hardware mute switch
+    try {
+      const nav = navigator as unknown as {
+        audioSession?: { type: string };
+      };
+      if (nav.audioSession && 'type' in nav.audioSession) {
+        nav.audioSession.type = 'playback';
+      }
+    } catch {
+      // unsupported browser
+    }
+
+    // iOS 14-16 fallback: play a tiny inline silent WAV on an <audio playsinline> element
+    // strictly inside the user gesture to promote the OS audio route to playback mode.
+    try {
+      if (typeof Audio !== 'undefined') {
+        if (!this.silentAudioEl) {
+          const el = new Audio(SILENT_WAV_DATA_URI);
+          el.setAttribute('playsinline', '');
+          el.setAttribute('webkit-playsinline', '');
+          el.preload = 'auto';
+          el.volume = 0.01;
+          this.silentAudioEl = el;
+        }
+        const playResult = this.silentAudioEl.play();
+        if (playResult && typeof playResult.then === 'function') {
+          playResult
+            .then(() => {
+              this.iosSessionPrimed = true;
+            })
+            .catch(() => {
+              // Retry on next user gesture if rejected
+            });
+        }
+      } else {
+        this.iosSessionPrimed = true;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  private primeWebKitBuffer(): void {
+    if (this.webkitBufferPrimed) return;
+    try {
+      const rawCtx = Tone.getContext().rawContext;
+      if (!rawCtx || typeof rawCtx.createBuffer !== 'function') return;
+      const buffer = rawCtx.createBuffer(1, 1, rawCtx.sampleRate || 44100);
+      const source = rawCtx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(rawCtx.destination);
+      source.start(0);
+      this.webkitBufferPrimed = true;
+    } catch {
+      // ignore
+    }
+  }
+
+  /**
+   * Synchronous gesture-safe unlock for iOS Safari / Android Chrome.
+   * Safe to call directly inside touchstart, touchend, pointerdown, click, and keydown.
+   */
+  public unlockSync(): void {
+    if (this.disposed) return;
+    this.primeIosPlaybackSession();
+
+    try {
+      const context = Tone.getContext();
+      context.lookAhead = 0.01;
+      const rawCtx = context.rawContext;
+      this.bindStateListener();
+
+      if (needsContextResume(rawCtx.state)) {
+        try {
+          void rawCtx.resume();
+        } catch {
+          // ignore
+        }
+        try {
+          void Tone.start();
+        } catch {
+          // ignore
+        }
+      }
+      this.primeWebKitBuffer();
+    } catch (err) {
+      console.warn('[YourMuse] Web Audio unlock warning:', err);
+    }
+
+    this.ensureGraphBuilt();
+    this.emitState();
+  }
+
   public async unlock(): Promise<void> {
     if (this.disposed) return;
-    if (this.initialized) {
-      try {
-        const ctx = Tone.getContext().rawContext;
-        if (ctx.state === 'suspended') {
-          await ctx.resume();
-        }
-      } catch {
-        // Ignore resume errors in restricted/headless environments
+    this.unlockSync();
+
+    try {
+      const context = Tone.getContext();
+      const rawCtx = context.rawContext;
+      if (needsContextResume(rawCtx.state)) {
+        await Promise.allSettled([Tone.start(), rawCtx.resume()]);
       }
+    } catch (err) {
+      console.warn('[YourMuse] Async Web Audio resume warning:', err);
+    }
+
+    this.emitState();
+  }
+
+  private createSyncReverb(
+    decaySeconds: number,
+    seed: number,
+  ): ConvolverNode | null {
+    try {
+      const context = Tone.getContext();
+      const sampleRate = context.sampleRate || 44100;
+      const length = Math.max(256, Math.floor(sampleRate * decaySeconds));
+      const buffer = context.createBuffer(2, length, sampleRate);
+      fillImpulseChannel(buffer.getChannelData(0), decaySeconds, sampleRate, seed);
+      fillImpulseChannel(
+        buffer.getChannelData(1),
+        decaySeconds,
+        sampleRate,
+        seed + 1337,
+      );
+      const convolver = context.createConvolver();
+      convolver.buffer = buffer;
+      return convolver;
+    } catch (err) {
+      console.warn('[YourMuse] Sync reverb unavailable; continuing dry:', err);
+      return null;
+    }
+  }
+
+  private ensureGraphBuilt(): void {
+    if (this.graphBuilt || this.disposed) return;
+
+    try {
+      this.masterLimiter = new Tone.Limiter(-1).toDestination();
+    } catch (err) {
+      console.warn('[YourMuse] Failed to create master limiter:', err);
       return;
     }
 
-    if (this.initPromise) {
-      return this.initPromise;
+    // Harmonic bus: parallel DRY path straight to masterLimiter + parallel WET FX send
+    try {
+      this.harmonicGain = new Tone.Gain(0.9).connect(this.masterLimiter);
+    } catch (err) {
+      console.warn('[YourMuse] Failed to create harmonic bus:', err);
+      return;
     }
 
-    this.initPromise = (async () => {
-      try {
-        await Tone.start();
-        const context = Tone.getContext();
-        context.lookAhead = 0.01;
-        if (context.rawContext.state === 'suspended') {
-          await context.rawContext.resume();
-        }
-      } catch {
-        // Continue graph build safely if audio output is blocked
-      }
-
-      if (this.disposed) return;
-      this.buildGraph();
-      this.initialized = true;
-    })();
-
-    return this.initPromise;
-  }
-
-  private buildGraph(): void {
     try {
-      this.masterLimiter = new Tone.Limiter(-2).toDestination();
-
-      // Harmonic bus: spacious dark ballroom shimmer
-      this.harmonicReverb = new Tone.Reverb({
-        decay: 4.6,
-        preDelay: 0.02,
-        wet: 0.36,
-      }).connect(this.masterLimiter);
-
+      this.harmonicWetGain = new Tone.Gain(0.34).connect(this.masterLimiter);
+      this.harmonicConvolver = this.createSyncReverb(2.9, 19417);
+      if (this.harmonicConvolver) {
+        this.harmonicConvolver.connect(
+          this.harmonicWetGain.input as unknown as AudioNode,
+        );
+        Tone.connect(this.harmonicGain, this.harmonicConvolver);
+      }
       this.harmonicDelay = new Tone.PingPongDelay({
         delayTime: '8n.',
         feedback: 0.16,
-        wet: 0.14,
-      }).connect(this.harmonicReverb);
+        wet: 1,
+      }).connect(this.harmonicWetGain);
+      const delaySend = new Tone.Gain(0.14).connect(this.harmonicDelay);
+      this.harmonicGain.connect(delaySend);
+    } catch (err) {
+      console.warn('[YourMuse] Harmonic FX send bypassed (dry stays live):', err);
+    }
 
-      this.harmonicGain = new Tone.Gain(0.84).connect(this.harmonicDelay);
+    // Dissonant bus: parallel DRY path straight to masterLimiter + parallel WET grit/reverb
+    try {
+      this.dissonantGain = new Tone.Gain(0.84).connect(this.masterLimiter);
+    } catch (err) {
+      console.warn('[YourMuse] Failed to create dissonant bus:', err);
+      return;
+    }
 
-      // Dissonant bus: subtle grit & tight cold chamber
-      this.dissonantReverb = new Tone.Reverb({
-        decay: 2.1,
-        preDelay: 0.01,
-        wet: 0.28,
-      }).connect(this.masterLimiter);
+    try {
+      this.dissonantWetGain = new Tone.Gain(0.24).connect(this.masterLimiter);
+      this.dissonantConvolver = this.createSyncReverb(1.5, 81253);
+      if (this.dissonantConvolver) {
+        this.dissonantConvolver.connect(
+          this.dissonantWetGain.input as unknown as AudioNode,
+        );
+        this.dissonantDistortion = new Tone.Distortion({
+          distortion: 0.28,
+          oversample: '2x',
+        });
+        Tone.connect(this.dissonantDistortion, this.dissonantConvolver);
+        this.dissonantGain.connect(this.dissonantDistortion);
+      }
+    } catch (err) {
+      console.warn('[YourMuse] Dissonant FX send bypassed (dry stays live):', err);
+    }
 
-      this.dissonantDistortion = new Tone.Distortion({
-        distortion: 0.28,
-        oversample: '2x',
-      }).connect(this.dissonantReverb);
-
-      this.dissonantGain = new Tone.Gain(0.76).connect(this.dissonantDistortion);
-
-      // Dry mechanical micro-click (10-15ms)
+    // Dry mechanical micro-click (10-15ms)
+    try {
       this.clickFilter = new Tone.Filter({
         type: 'bandpass',
         frequency: 3400,
         Q: 2.4,
       }).connect(this.masterLimiter);
-
       this.clickNoise = new Tone.NoiseSynth({
         noise: { type: 'white' },
         envelope: {
@@ -141,9 +387,13 @@ export class MarionetteAudioEngine {
           sustain: 0,
           release: 0.003,
         },
-        volume: -20,
+        volume: -12,
       }).connect(this.clickFilter);
+    } catch (err) {
+      console.warn('[YourMuse] clickNoise init skipped:', err);
+    }
 
+    try {
       this.clickTap = new Tone.MembraneSynth({
         pitchDecay: 0.008,
         octaves: 2.2,
@@ -154,10 +404,14 @@ export class MarionetteAudioEngine {
           sustain: 0,
           release: 0.003,
         },
-        volume: -21,
+        volume: -13,
       }).connect(this.masterLimiter);
+    } catch (err) {
+      console.warn('[YourMuse] clickTap init skipped:', err);
+    }
 
-      // Harmonic layer 1: glass celesta / music-box chime
+    // Harmonic layer 1: glass celesta / music-box chime
+    try {
       this.celestaSynth = new Tone.PolySynth(Tone.FMSynth, {
         harmonicity: 3,
         modulationIndex: 2.4,
@@ -175,10 +429,14 @@ export class MarionetteAudioEngine {
           sustain: 0.05,
           release: 0.8,
         },
-        volume: -10,
+        volume: -4,
       }).connect(this.harmonicGain);
+    } catch (err) {
+      console.warn('[YourMuse] celestaSynth init skipped:', err);
+    }
 
-      // Harmonic layer 2: warm harp pluck
+    // Harmonic layer 2: warm harp pluck
+    try {
       this.harpSynth = new Tone.PolySynth(Tone.Synth, {
         oscillator: { type: 'triangle' },
         envelope: {
@@ -187,10 +445,14 @@ export class MarionetteAudioEngine {
           sustain: 0.14,
           release: 1.8,
         },
-        volume: -13,
+        volume: -6,
       }).connect(this.harmonicGain);
+    } catch (err) {
+      console.warn('[YourMuse] harpSynth init skipped:', err);
+    }
 
-      // Harmonic layer 3: bowed glass sustain swell
+    // Harmonic layer 3: bowed glass sustain swell
+    try {
       this.glassPadSynth = new Tone.PolySynth(Tone.AMSynth, {
         harmonicity: 2,
         oscillator: { type: 'sine' },
@@ -207,22 +469,24 @@ export class MarionetteAudioEngine {
           sustain: 0.35,
           release: 1.2,
         },
-        volume: -18,
+        volume: -12,
       }).connect(this.harmonicGain);
+    } catch (err) {
+      console.warn('[YourMuse] glassPadSynth init skipped:', err);
+    }
 
-      // Dissonant 1 (C#4): brittle wood crack + detuned FM metallic scrape
+    // Dissonant 1 (C#4): brittle wood crack + detuned FM metallic scrape
+    try {
       this.crackFilter = new Tone.Filter({
         type: 'highpass',
         frequency: 2600,
         Q: 1.8,
       }).connect(this.dissonantGain);
-
       this.crackNoise = new Tone.NoiseSynth({
         noise: { type: 'white' },
         envelope: { attack: 0.001, decay: 0.022, sustain: 0, release: 0.008 },
-        volume: -8,
+        volume: -4,
       }).connect(this.crackFilter);
-
       this.scrapeFm = new Tone.PolySynth(Tone.FMSynth, {
         harmonicity: 5.17,
         modulationIndex: 32,
@@ -236,10 +500,14 @@ export class MarionetteAudioEngine {
           sustain: 0.25,
           release: 0.3,
         },
-        volume: -15,
+        volume: -8,
       }).connect(this.dissonantGain);
+    } catch (err) {
+      console.warn('[YourMuse] C#4 synth init skipped:', err);
+    }
 
-      // Dissonant 3 (D#4): icy tritone / minor-9th bell clash
+    // Dissonant 3 (D#4): icy tritone / minor-9th bell clash
+    try {
       this.bellClashFm = new Tone.PolySynth(Tone.FMSynth, {
         harmonicity: 4.31,
         modulationIndex: 22,
@@ -253,53 +521,61 @@ export class MarionetteAudioEngine {
           sustain: 0.1,
           release: 0.6,
         },
-        volume: -14,
+        volume: -8,
       }).connect(this.dissonantGain);
+    } catch (err) {
+      console.warn('[YourMuse] D#4 synth init skipped:', err);
+    }
 
-      // Dissonant 6 (F#4): clipped sub-thud + high-Q bowed-metal screech
+    // Dissonant 6 (F#4): clipped sub-thud + high-Q bowed-metal screech
+    try {
       this.subThud = new Tone.MembraneSynth({
         pitchDecay: 0.09,
         octaves: 3,
         oscillator: { type: 'sine' },
         envelope: { attack: 0.001, decay: 0.34, sustain: 0, release: 0.12 },
-        volume: -6,
+        volume: -3,
       }).connect(this.dissonantGain);
-
       this.screechFilter = new Tone.Filter({
         type: 'bandpass',
         frequency: 1850,
         Q: 14,
       }).connect(this.dissonantGain);
-
       this.screechSynth = new Tone.Synth({
         oscillator: { type: 'sawtooth' },
         envelope: { attack: 0.025, decay: 0.5, sustain: 0.52, release: 0.55 },
-        volume: -11,
+        volume: -7,
       }).connect(this.screechFilter);
+    } catch (err) {
+      console.warn('[YourMuse] F#4 synth init skipped:', err);
+    }
 
-      // Dissonant 8 (G#4): broken music-box jam bending sluggishly downward
+    // Dissonant 8 (G#4): broken music-box jam bending sluggishly downward
+    try {
       this.hangJamSynth = new Tone.PolySynth(Tone.FMSynth, {
         harmonicity: 3.74,
         modulationIndex: 18,
         oscillator: { type: 'triangle' },
         modulation: { type: 'sawtooth' },
         envelope: { attack: 0.004, decay: 0.9, sustain: 0.34, release: 0.8 },
-        volume: -14,
+        volume: -8,
       }).connect(this.dissonantGain);
+    } catch (err) {
+      console.warn('[YourMuse] G#4 synth init skipped:', err);
+    }
 
-      // Dissonant 10 (A#4): bowed-cymbal noise rasp + grinding minor-second FM
+    // Dissonant 10 (A#4): bowed-cymbal noise rasp + grinding minor-second FM
+    try {
       this.raspFilter = new Tone.Filter({
         type: 'bandpass',
         frequency: 4200,
         Q: 9,
       }).connect(this.dissonantGain);
-
       this.raspNoise = new Tone.NoiseSynth({
         noise: { type: 'pink' },
         envelope: { attack: 0.01, decay: 0.42, sustain: 0.14, release: 0.25 },
-        volume: -10,
+        volume: -6,
       }).connect(this.raspFilter);
-
       this.fractureFm = new Tone.PolySynth(Tone.FMSynth, {
         harmonicity: 6.73,
         modulationIndex: 28,
@@ -307,31 +583,44 @@ export class MarionetteAudioEngine {
         modulation: { type: 'triangle' },
         detune: -23,
         envelope: { attack: 0.002, decay: 0.72, sustain: 0.26, release: 0.5 },
-        volume: -16,
+        volume: -9,
       }).connect(this.dissonantGain);
-    } catch {
-      // Safe no-op if Web Audio graph fails in constrained environments
+    } catch (err) {
+      console.warn('[YourMuse] A#4 synth init skipped:', err);
     }
+
+    this.graphBuilt = Boolean(this.celestaSynth || this.harpSynth || this.scrapeFm);
   }
 
   private triggerMicroClick(isRelease = false): void {
-    if (!this.clickNoise || !this.clickTap) return;
-    try {
-      const now = Tone.now();
-      const gainScale = isRelease ? 0.28 : 1.0;
-      this.clickNoise.triggerAttackRelease(
-        isRelease ? 0.008 : 0.012,
-        now,
-        0.55 * gainScale,
-      );
-      this.clickTap.triggerAttackRelease(
-        isRelease ? 'C6' : 'E6',
-        0.01,
-        now,
-        0.48 * gainScale,
-      );
-    } catch {
-      // Ignore scheduling races
+    const now = Tone.now();
+    const gainScale = isRelease ? 0.32 : 1.0;
+    if (this.clickNoise) {
+      try {
+        const t = createMonotonicTime(this.lastClickNoiseTime, now);
+        this.lastClickNoiseTime = t;
+        this.clickNoise.triggerAttackRelease(
+          isRelease ? 0.008 : 0.012,
+          t,
+          0.62 * gainScale,
+        );
+      } catch {
+        // Ignore rapid trigger scheduling races
+      }
+    }
+    if (this.clickTap) {
+      try {
+        const t = createMonotonicTime(this.lastClickTapTime, now);
+        this.lastClickTapTime = t;
+        this.clickTap.triggerAttackRelease(
+          isRelease ? 'C6' : 'E6',
+          0.01,
+          t,
+          0.54 * gainScale,
+        );
+      } catch {
+        // Ignore rapid trigger scheduling races
+      }
     }
   }
 
@@ -341,10 +630,11 @@ export class MarionetteAudioEngine {
     if (this.activeNotes.has(keyIndex)) return;
     this.activeNotes.add(keyIndex);
 
-    if (!this.initialized) {
-      void this.unlock();
-      return;
+    // Always wake Web Audio synchronously inside the user gesture if missing/suspended/interrupted
+    if (!this.graphBuilt || needsContextResume(this.getContextState())) {
+      this.unlockSync();
     }
+    if (!this.graphBuilt) return;
 
     const spec = PIANO_KEYS[keyIndex];
     const now = Tone.now();
@@ -353,31 +643,41 @@ export class MarionetteAudioEngine {
     try {
       if (spec.kind === 'harmonic') {
         const shimmer = SHIMMER_NOTES[keyIndex] ?? spec.note;
-        this.celestaSynth?.triggerAttack(shimmer, now, 0.72);
-        this.harpSynth?.triggerAttack(spec.note, now, 0.8);
-        this.glassPadSynth?.triggerAttack(spec.note, now, 0.55);
+        this.celestaSynth?.triggerAttack(shimmer, now, 0.78);
+        this.harpSynth?.triggerAttack(spec.note, now, 0.85);
+        this.glassPadSynth?.triggerAttack(spec.note, now, 0.62);
       } else {
         switch (keyIndex) {
-          case 1: // C#4 — Snapped Neck
-            this.crackNoise?.triggerAttackRelease(0.022, now, 0.9);
-            this.scrapeFm?.triggerAttack(['C#4', 'G4'], now, 0.7);
+          case 1: {
+            // C#4 — Snapped Neck
+            const ct = createMonotonicTime(this.lastCrackNoiseTime, now);
+            this.lastCrackNoiseTime = ct;
+            this.crackNoise?.triggerAttackRelease(0.022, ct, 0.9);
+            this.scrapeFm?.triggerAttack(['C#4', 'G4'], now, 0.72);
             break;
+          }
           case 3: // D#4 — Hyper-Extended Splay
-            this.bellClashFm?.triggerAttack(['D#4', 'A4', 'E5'], now, 0.65);
+            this.bellClashFm?.triggerAttack(['D#4', 'A4', 'E5'], now, 0.68);
             break;
-          case 6: // F#4 — Clawing Crouch
-            this.subThud?.triggerAttackRelease(55, 0.34, now, 0.95);
-            this.screechFilter?.frequency.setValueAtTime(1650, now);
+          case 6: {
+            // F#4 — Clawing Crouch
+            const tt = createMonotonicTime(this.lastSubThudTime, now);
+            this.lastSubThudTime = tt;
+            this.subThud?.triggerAttackRelease(55, 0.34, tt, 0.95);
+            const st = createMonotonicTime(this.lastScreechTime, now);
+            this.lastScreechTime = st;
+            this.screechFilter?.frequency.setValueAtTime(1650, st);
             this.screechFilter?.frequency.exponentialRampToValueAtTime(
               2320,
-              now + 0.45,
+              st + 0.45,
             );
-            this.screechSynth?.triggerAttack('F#5', now, 0.62);
+            this.screechSynth?.triggerAttack('F#5', st, 0.66);
             break;
+          }
           case 8: {
             // G#4 — Suspended Hang (broken music-box pitch bend)
             this.hangJamSynth?.set({ detune: 0 });
-            this.hangJamSynth?.triggerAttack(['G#4', 'A4', 'D5'], now, 0.62);
+            this.hangJamSynth?.triggerAttack(['G#4', 'A4', 'D5'], now, 0.66);
             if (this.hangBendTimer !== null) {
               window.clearInterval(this.hangBendTimer);
             }
@@ -397,16 +697,20 @@ export class MarionetteAudioEngine {
             }, 25);
             break;
           }
-          case 10: // A#4 — Torsion Fracture
-            this.raspNoise?.triggerAttackRelease(0.45, now, 0.8);
-            this.fractureFm?.triggerAttack(['A#4', 'B4'], now, 0.68);
+          case 10: {
+            // A#4 — Torsion Fracture
+            const rt = createMonotonicTime(this.lastRaspNoiseTime, now);
+            this.lastRaspNoiseTime = rt;
+            this.raspNoise?.triggerAttackRelease(0.45, rt, 0.82);
+            this.fractureFm?.triggerAttack(['A#4', 'B4'], now, 0.72);
             break;
+          }
           default:
             break;
         }
       }
-    } catch {
-      // Prevent synth voice exceptions from breaking UI interaction
+    } catch (err) {
+      console.warn('[YourMuse] noteOn failed:', err);
     }
   }
 
@@ -415,7 +719,7 @@ export class MarionetteAudioEngine {
     if (!this.activeNotes.has(keyIndex)) return;
     this.activeNotes.delete(keyIndex);
 
-    if (!this.initialized) return;
+    if (!this.graphBuilt) return;
 
     const spec = PIANO_KEYS[keyIndex];
     if (!spec) return;
@@ -437,9 +741,12 @@ export class MarionetteAudioEngine {
           case 3:
             this.bellClashFm?.triggerRelease(['D#4', 'A4', 'E5'], now);
             break;
-          case 6:
-            this.screechSynth?.triggerRelease(now);
+          case 6: {
+            const st = createMonotonicTime(this.lastScreechTime, now);
+            this.lastScreechTime = st;
+            this.screechSynth?.triggerRelease(st);
             break;
+          }
           case 8:
             if (this.hangBendTimer !== null) {
               window.clearInterval(this.hangBendTimer);
@@ -475,6 +782,26 @@ export class MarionetteAudioEngine {
       this.hangBendTimer = null;
     }
 
+    try {
+      this.harmonicConvolver?.disconnect();
+    } catch {
+      // ignore
+    }
+    try {
+      this.dissonantConvolver?.disconnect();
+    } catch {
+      // ignore
+    }
+    if (this.silentAudioEl) {
+      try {
+        this.silentAudioEl.pause();
+        this.silentAudioEl.src = '';
+      } catch {
+        // ignore
+      }
+      this.silentAudioEl = null;
+    }
+
     const nodes: Array<{ dispose: () => void } | null> = [
       this.celestaSynth,
       this.harpSynth,
@@ -494,11 +821,11 @@ export class MarionetteAudioEngine {
       this.clickFilter,
       this.clickTap,
       this.harmonicGain,
+      this.harmonicWetGain,
       this.harmonicDelay,
-      this.harmonicReverb,
       this.dissonantGain,
+      this.dissonantWetGain,
       this.dissonantDistortion,
-      this.dissonantReverb,
       this.masterLimiter,
     ];
     for (const node of nodes) {
@@ -508,7 +835,8 @@ export class MarionetteAudioEngine {
         // ignore
       }
     }
-    this.initialized = false;
+    this.stateListeners.clear();
+    this.graphBuilt = false;
   }
 }
 

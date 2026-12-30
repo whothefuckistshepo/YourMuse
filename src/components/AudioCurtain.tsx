@@ -1,18 +1,26 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 interface AudioCurtainProps {
   onUnlock: () => void | Promise<void>;
+  onDismissed?: () => void;
 }
 
-export function AudioCurtain({ onUnlock }: AudioCurtainProps) {
+export function AudioCurtain({ onUnlock, onDismissed }: AudioCurtainProps) {
   const [exiting, setExiting] = useState(false);
   const [unmounted, setUnmounted] = useState(false);
+  const enteredRef = useRef(false);
+
+  const primeUnlock = useCallback(() => {
+    void onUnlock();
+  }, [onUnlock]);
 
   const handleEnter = useCallback(() => {
-    if (exiting) return;
-    setExiting(true);
     void onUnlock();
-  }, [exiting, onUnlock]);
+    if (enteredRef.current) return;
+    enteredRef.current = true;
+    setExiting(true);
+    onDismissed?.();
+  }, [onDismissed, onUnlock]);
 
   useEffect(() => {
     if (!exiting) return;
@@ -42,10 +50,10 @@ export function AudioCurtain({ onUnlock }: AudioCurtainProps) {
       role="button"
       tabIndex={0}
       aria-label="Touch to enter the ballroom"
-      onPointerDown={(e) => {
-        e.preventDefault();
-        handleEnter();
-      }}
+      onTouchStart={primeUnlock}
+      onPointerDown={primeUnlock}
+      onTouchEnd={handleEnter}
+      onClick={handleEnter}
       onKeyDown={(e) => {
         if (e.key === 'Enter' || e.key === ' ') {
           e.preventDefault();

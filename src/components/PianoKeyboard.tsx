@@ -1,4 +1,5 @@
 import { useCallback, useRef, type PointerEvent as ReactPointerEvent } from 'react';
+import { audioEngine } from '../engine/audioEngine';
 import {
   BLACK_BAND_RATIO,
   type KeyboardTouchTracker,
@@ -164,6 +165,8 @@ export function PianoKeyboard({
       <div
         ref={setSurfaceRef}
         id="piano-keyboard-surface"
+        onTouchStart={() => audioEngine.unlockSync()}
+        onTouchEnd={() => audioEngine.unlockSync()}
         onPointerDown={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerEnd}
